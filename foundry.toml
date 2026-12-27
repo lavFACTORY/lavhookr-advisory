@@ -1,0 +1,30 @@
+# The release's own compiler settings (hookr-1/foundry.toml), so a build here matches what the reviewers
+# build. evm_version "prague" is the release's value; on a Foundry older than Prague, "cancun" compiles the
+# same sources and changes only the bytecode hash.
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+libs = ["lib"]
+solc = "0.8.37"
+optimizer = true
+optimizer_runs = 200
+via_ir = true
+evm_version = "prague"
+bytecode_hash = "ipfs"
+
+# The gas benchmark deploys the real LiquidAccountVault, vendored under test/vendor/lav-vault, built as the
+# protocol repo builds it: solc 0.8.24, optimizer 200, evm shanghai, no via_ir, no metadata hash. The
+# restriction names only those files; nothing imports them, the benchmark loads the artifact by path.
+additional_compiler_profiles = [
+    { name = "lav-vault", via_ir = false, evm_version = "shanghai", optimizer_runs = 200, bytecode_hash = "None" },
+]
+compilation_restrictions = [
+    { paths = "test/vendor/lav-vault/**", compiler = "solc", version = "=0.8.24", via_ir = false, evm_version = "shanghai", optimizer_runs = 200, bytecode_hash = "None" },
+]
+
+[fuzz]
+runs = 256
+
+[rpc_endpoints]
+robinhood = "https://rpc.mainnet.chain.robinhood.com"
