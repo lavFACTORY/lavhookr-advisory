@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.37;
 
-import {BenchBase, BenchToken, IBenchVault} from "./GasBenchmark.t.sol";
-import {LavHookrSpigot} from "../src/LavHookrSpigot.sol";
+import {BenchBase, BenchToken, BenchRoot, IBenchVault} from "./GasBenchmark.t.sol";
+import {LavVaultAdvisory} from "../src/LavVaultAdvisory.sol";
+import {IHookrRegistry} from "hookr/interfaces/IHookrRegistry.sol";
+import {LavHookrSpigot, ILavFactory} from "../src/LavHookrSpigot.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {PoolId, PoolIdLibrary} from "@uniswap/v4-core/src/types/PoolId.sol";
 import {Currency} from "@uniswap/v4-core/src/types/Currency.sol";
 import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
+import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {HookrTypes} from "hookr/types/HookrTypes.sol";
 
 interface VmRegression {
@@ -77,24 +80,28 @@ contract Regression is BenchBase {
     }
 
     function test_vaultCannotBeReplaced() external {
-        address first = spigot.deployVaultForPool{value: FEE}(address(root), idA);
+        PoolId id = _open(address(subject), address(quote), 83, _split(OPS_WALLET));
+        address first = spigot.deployVaultForPool{value: FEE}(address(root), id);
         VMR.deal(STRANGER, FEE);
         VMR.prank(STRANGER);
-        try spigot.deployVaultForPool{value: FEE}(address(root), idA) {
+        try spigot.deployVaultForPool{value: FEE}(address(root), id) {
             revert("vault replaced");
         } catch (bytes memory r) {
             require(bytes4(r) == LavHookrSpigot.VaultAlreadyDeployed.selector, "wrong error");
         }
-        spigot.pull(address(root), idA);
-        require(spigot.vaultOf(address(root), idA) == first, "vault changed");
+        quote.mint(address(rules), PULL_AMOUNT);
+        rules.accrue(advisory.spigotOf(address(root), id), Currency.wrap(address(quote)), PULL_AMOUNT);
+        spigot.pull(address(root), id);
+        require(spigot.vaultOf(address(root), id) == first, "vault changed");
         require(first != spigot.vaultOf(address(root), idD), "two pools share a vault");
     }
 
     // A stranger who deploys first gains nothing: same token pair, and the ops wallet owns the vault.
     function test_strangerDeployGivesTheSameVaultSetup() external {
+        PoolId id = _open(address(subject), address(quote), 84, _split(OPS_WALLET));
         VMR.deal(STRANGER, FEE);
         VMR.prank(STRANGER);
-        IBenchVault v = IBenchVault(spigot.deployVaultForPool{value: FEE}(address(root), idA));
+        IBenchVault v = IBenchVault(spigot.deployVaultForPool{value: FEE}(address(root), id));
         require(v.owner() == OPS_WALLET, "owner");
         require(v.stakingToken() == address(subject) && v.yieldToken() == address(quote), "tokens");
     }
@@ -118,6 +125,39 @@ contract Regression is BenchBase {
     function test_bindNativeQuote() external {
         _open(address(subject), address(0), 79, "");
         _open(address(subject), address(0), 80, _split(OPS_WALLET));
+    }
+
+    // Bind refuses an ERC-20 quote the registry does not know as CATALOG or CLASS; native ETH is not checked.
+    function test_bindRejectsUnreviewedQuote() external {
+        BenchToken q = new BenchToken("UNREV", "UNREV", 18);
+        registry.setBadge(address(q), IHookrRegistry.QuoteBadge.UNREVIEWED);
+        (PoolKey memory key, HookrTypes.PoolConfig memory pc,) = _prepare(address(subject), address(q), 87);
+        try root.bind(key, pc, "") {
+            revert("bind accepted UNREVIEWED quote");
+        } catch (bytes memory r) {
+            require(bytes4(r) == LavVaultAdvisory.QuoteNotReviewed.selector, "wrong error");
+        }
+    }
+
+    // Bind refuses a pool on a spigot whose advisory slot is not this advisory.
+    function test_bindRequiresSpigotPinnedToAdvisory() external {
+        LavHookrSpigot s2 = new LavHookrSpigot(ILavFactory(address(factory)), address(weth), address(0));
+        LavVaultAdvisory pinned = new LavVaultAdvisory(IHookrRegistry(address(registry)), address(s2));
+        LavVaultAdvisory other = new LavVaultAdvisory(IHookrRegistry(address(registry)), address(s2));
+        s2.setAdvisory(address(pinned));
+        BenchRoot root2 = new BenchRoot(IHookrRegistry(address(registry)), IPoolManager(POOL_MANAGER), address(other));
+        registry.setRoot(address(root2));
+        registry.setAdvisory(address(other));
+        PoolKey memory key = PoolKey(Currency.wrap(address(quote)), Currency.wrap(address(subject)), 88, 60, IHooks(address(root2)));
+        PoolId id = key.toId();
+        HookrTypes.PoolConfig memory pc = _poolConfig(LAUNCHER);
+        pc.advisory = address(other);
+        root2.setPoolConfig(id, pc);
+        try root2.bind(key, pc, "") {
+            revert("bind accepted a spigot pinned to another advisory");
+        } catch (bytes memory r) {
+            require(bytes4(r) == LavVaultAdvisory.InvalidConfig.selector, "wrong error");
+        }
     }
 
     // ---- the vault leg ----
@@ -182,12 +222,55 @@ contract Regression is BenchBase {
         VMR.deal(address(rules), 1 ether);
         rules.accrue(advisory.spigotOf(address(root), id), Currency.wrap(address(0)), 1 ether);
         VMR.mockCallRevert(address(weth), abi.encodeWithSignature("transfer(address,uint256)", vault), "blocked");
-        uint256 float0 = spigot.creationFloat();
         spigot.pull(address(root), id);
         require(PROTOCOL_RECIPIENT.balance == 0.2 ether && OPS_WALLET.balance == 0.398 ether, "eth shares");
         require(spigot.owed(Currency.wrap(address(weth)), vault) == 0.398 ether, "weth not owed");
         require(weth.balanceOf(address(spigot)) == 0.398 ether, "weth not backed");
-        require(address(spigot).balance == float0 && spigot.creationFloat() == float0, "float touched");
+        require(address(spigot).balance == 0, "eth left in spigot");
+    }
+
+    // No vault: pull pays Hookr, the keeper and the ops wallet, and keeps the vault share until the vault exists.
+    function test_pullWithoutVault_paysAndHolds_thenDeployDelivers() external {
+        PoolId id = _open(address(subject), address(quote), 85, _split(OPS_WALLET));
+        require(spigot.vaultOf(address(root), id) == address(0), "vault exists");
+        quote.mint(address(rules), PULL_AMOUNT);
+        rules.accrue(advisory.spigotOf(address(root), id), Currency.wrap(address(quote)), PULL_AMOUNT);
+        uint256 h0 = quote.balanceOf(PROTOCOL_RECIPIENT);
+        uint256 o0 = quote.balanceOf(OPS_WALLET);
+        uint256 t0 = quote.balanceOf(address(this));
+        spigot.pull(address(root), id);
+        require(quote.balanceOf(PROTOCOL_RECIPIENT) - h0 == HOOKR_PART, "hookr share");
+        require(quote.balanceOf(address(this)) - t0 == TIP_PART, "keeper tip");
+        require(quote.balanceOf(OPS_WALLET) - o0 == HALF, "ops share");
+        require(spigot.held(address(root), id, Currency.wrap(address(quote))) == HALF, "not held");
+        require(quote.balanceOf(address(spigot)) == HALF, "held not backed");
+        require(spigot.vaultOf(address(root), id) == address(0), "vault created");
+        try spigot.deliverHeld(address(root), id) {
+            revert("deliverHeld without vault");
+        } catch (bytes memory r) {
+            require(bytes4(r) == LavHookrSpigot.VaultNotDeployed.selector, "wrong error");
+        }
+        address vault = spigot.deployVaultForPool{value: FEE}(address(root), id);
+        require(spigot.held(address(root), id, Currency.wrap(address(quote))) == 0, "held not cleared");
+        require(quote.balanceOf(address(spigot)) == 0, "residue");
+        require(IBenchVault(vault).accountedYieldBalance() == HALF * 9 / 10, "90% streamed");
+    }
+
+    // Native quote, no vault: the ETH share waits in `held`, and deployVaultForPool wraps and delivers it.
+    function test_nativePullWithoutVault_holdsEth() external {
+        PoolId id = _open(address(subject), address(0), 86, _split(OPS_WALLET));
+        VMR.deal(address(rules), 1 ether);
+        rules.accrue(advisory.spigotOf(address(root), id), Currency.wrap(address(0)), 1 ether);
+        spigot.pull(address(root), id);
+        require(PROTOCOL_RECIPIENT.balance == 0.2 ether, "hookr");
+        require(OPS_WALLET.balance == 0.398 ether, "ops");
+        require(spigot.held(address(root), id, Currency.wrap(address(0))) == 0.398 ether, "not held");
+        require(address(spigot).balance == 0.398 ether, "held not backed");
+        address vault = spigot.deployVaultForPool{value: FEE}(address(root), id);
+        require(spigot.held(address(root), id, Currency.wrap(address(0))) == 0, "held not cleared");
+        require(address(spigot).balance == 0, "eth residue");
+        require(weth.balanceOf(vault) == 0.398 ether * 9 / 10, "not wrapped to vault");
+        require(IBenchVault(vault).accountedYieldBalance() == 0.398 ether * 9 / 10, "90% streamed");
     }
 
     // A starved call reverts whole; it cannot push the vault share into the fallback.

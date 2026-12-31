@@ -21,8 +21,8 @@ The first run downloads solc 0.8.37. On a Foundry older than Prague, change `evm
 | `src/LavVaultAdvisory.sol`, `src/LavHookrSpigot.sol` | the reviewed contracts. This is the only copy in the archive |
 | `test/Smoke.t.sol` | the smoke test, written without forge-std so nothing here can drift from what was reviewed |
 | `test/GasBenchmark.t.sol` | the gas benchmark: `bind`, `beforeSwap`, `afterSwap` and `pull`; the pull path runs the real vault |
-| `test/Regression.t.sol` | the regression tests of the 2026-12-27 audit: one vault per pool, the quote's decimals, the ops wallet, and the isolated vault leg |
-| `test/TakePathFork.t.sol` | the Hookr take-path proof on a fork of the new hook: launcher pools, all four swap quadrants, the lane executor's exempt swap, the frozen share, the pull rounding invariant, and the mutant that keeps the take |
+| `test/Regression.t.sol` | the regression tests: one vault per pool, the quote's decimals and registry badge, the ops wallet, the spigot pin, the isolated vault leg, and the held vault share |
+| `test/TakePathFork.t.sol` | the Hookr take-path proof on a fork of the new hook: launcher pools, the launch dev buy, all four swap quadrants, the lane executor paying the take, totals summed from `FeesAllocated`, a native-quote pool that holds its vault share before `deployVaultForPool`, the frozen share, the pull rounding invariant, and the mutant that keeps the take |
 | `test/vendor/lav-vault/` | the real `LiquidAccountVault` and `ILiquidAccountVault`, built as the protocol repo builds them. Only comment characters outside ASCII were replaced; the compiled bytecode is identical to the original's |
 | `lib/v4-core/src/types/PoolId.sol` | the original file of `Uniswap/v4-core` at `46c6834698c48bc4a463a86d8420f4eb1d7f3b75`, the commit `hookr-contracts` pins |
 | `lib/v4-core/src/...`, the rest | local stubs of the other v4-core units the contracts import |
@@ -61,42 +61,45 @@ measures them on a real PoolManager.
 
 ## Status
 
-State of 2026-12-27. Every number here is measured. Both contracts compile with solc 0.8.37 and all suites
-are green: `Smoke` 1 passed, `GasBenchmark` 11 passed, `Regression` 12 passed and `TakePathFork` 2 passed,
-26 in total.
+State of 2026-12-31. Every number here is measured. Both contracts compile with solc 0.8.37 and all suites
+are green: `Smoke` 1 passed, `GasBenchmark` 11 passed, `Regression` 16 passed and `TakePathFork` 3 passed,
+31 in total.
 
 | contract | deploy gas | runtime, bytes | initcode, bytes |
 | --- | --- | --- | --- |
-| `LavVaultAdvisory` | 1,858,356 | 8,280 | 8,827 |
-| `LavHookrSpigot` | 2,101,812 | 9,184 | 10,325 |
+| `LavVaultAdvisory` | 1,803,148 | 8,025 | 8,572 |
+| `LavHookrSpigot` | 2,026,398 | 8,837 | 9,904 |
 
-Initcode is without constructor arguments. `advisory.spigotOf` measured 1,232 gas against the spigot's 1,202,
+Initcode is without constructor arguments. `advisory.spigotOf` measured 1,232 gas against the spigot's 1,180,
 and the test asserts the two return the same address for the same (root, id).
 
 The callbacks against the local mocks, caller frame:
 
 | call | gas |
 | --- | --- |
-| `bind`, widest 128-byte path | 148,237 |
-| `bind`, 1-click path | 76,276 |
+| `bind`, widest 128-byte path | 128,129 |
+| `bind`, 1-click path | 81,729 |
 | `beforeSwap`, exact-input buy / exact-output sell | 7,693 / 7,697 |
 | `afterSwap`, exact-output buy / exact-input sell | 7,771 / 7,786 |
-| `pull`, first call, deploys the vault | 4,107,444 |
-| `pull`, steady | 197,153 |
+| `pull`, first call (claim account created, vault already deployed) | 488,668 |
+| `pull`, steady | 199,402 |
 
-A steady `pull` spends 197,153 but needs about 637,000 gas available in the call, and a first one about
-4,442,000: the vault leg refuses to start short of its 500,000 gas cap. On the fork, against the real
-`HookrRoot`, `HookrRules` and `HookrRegistry`, the widest `bind` frame is 128,427 gas, 51,573 under the 180,000
-floor. `MIN_TAKE_PIPS = 2,000` (0.20%): every nonzero buy/sell side, and the larger side, must be at least it,
+A steady `pull` spends 199,402 but needs 638,672 gas available in the call, and a first one 813,565: the vault leg refuses to start short of its 500,000 gas cap. `pull` no longer deploys a vault; the
+vault is created by `deployVaultForPool` (0.002 ETH from the caller) and a missing vault only sends the vault
+share to `held[root][id][quote]`. On the fork, against the real
+`HookrRoot`, `HookrRules` and `HookrRegistry`, the widest `bind` frame is 108,345 gas, 71,655 under the 180,000
+bound. `MIN_TAKE_PIPS = 2,000` (0.20%): every nonzero buy/sell side, and the larger side, must be at least it,
 while one side may stay zero (a directional take).
 
 `test/TakePathFork.t.sol` is the take-path proof on a fork of the new hook (`HookrRoot` `0x00004004...7ffF`,
 `HookrRules` `0x9A6Eb6b0...46CD`, `HookrRegistry` `0x90f222e7...88Ea`, `HookrLauncher` `0xf5987762...3435`),
-pinned to L2 block 147,636,921. The advisory is admitted through the registry, two pools open through the
-launcher with recapture on and `protocolShareBps` 2,000 and 3,000, the launch dev buy and all four swap
-quadrants with pseudo-random sizes run, the lane executor's own swap is exempt (take 0), the frozen share is
-paid to `rules.protocolRecipient()` rounded down once per `pull()`, and the mutant that keeps the take fails
-the same check. The output of `forge test --match-contract TakePathFork -vvvv` is `FORK-REPORT.txt`, with the
+pinned to L2 block 150,742,120. The advisory is admitted through the registry, two WETH pools and one native
+ETH pool open through the launcher with recapture on and `protocolShareBps` 2,000 and 3,000, the launch dev
+buy (exempt, 0 take) and all four swap quadrants with pseudo-random sizes run, the lane executor's own swap
+pays the normal 1% take, totals are summed from `FeesAllocated` events, the native pool's pull keeps its
+vault share in `held` until `deployVaultForPool` wraps it into WETH and delivers it, the frozen share is paid
+to `rules.protocolRecipient()` rounded down once per `pull()`, and the mutant that keeps the take fails the
+same check. The output of `forge test --match-contract TakePathFork -vvvv` is `FORK-REPORT.txt`, with the
 tree-drawing characters and arrows replaced by ASCII and trailing spaces cut.
 
 It forks through the `robinhood` endpoint in `foundry.toml` (`https://rpc.mainnet.chain.robinhood.com`, chain
@@ -110,9 +113,9 @@ The registry pins the runtime hash of the exact deployment. `registry`, `spigotR
 
 | what | keccak256 of the runtime |
 | --- | --- |
-| `LavVaultAdvisory`, the fork test's deployment from this archive | `0x4957def38039dc7740783b0b5b053c7f2912c8dbac7d856cb5439d4100ccf3d3` |
-| `LavVaultAdvisory`, immutables zero, `bytecode_hash = "none"` | `0x53c0e5cd95c15cfd777a17af79c27cb4de0160a219ed9c169e85bed0a1959bb2` |
-| `LavHookrSpigot`, immutables zero, `bytecode_hash = "none"` | `0x81f9f7b77d15e0fb97e2a93bf7c5b50bf3460dac5a85189f0be413d0a0fea7e1` |
+| `LavVaultAdvisory`, the fork test's deployment from this archive | `0x70e8824dc12bfd291cfb524d257c3ea25e8396c9ae02c6d09bd6ec0b76f5f497` |
+| `LavVaultAdvisory`, immutables zero, `bytecode_hash = "none"` | `0xd9132d52d32158876d3c4511ff5edbd0719f98fa15dea6ca15f60f013b8e5678` |
+| `LavHookrSpigot`, immutables zero, `bytecode_hash = "none"` | `0xdefe9526d000a6187018890f3a3895f3811e5854921c70b0f8238ee1d1098a63` |
 
 The last two are the same from this archive and from the full trees, so they are the ones to compare a build
 by. None of the three is the value for the registry: that one is read from the deployed address.

@@ -171,8 +171,15 @@ contract BenchRegistry {
         a.failOpen = false;
     }
 
-    function badgeForQuote(address) external pure returns (IHookrRegistry.QuoteBadge) {
-        return IHookrRegistry.QuoteBadge.CATALOG;
+    mapping(address => IHookrRegistry.QuoteBadge) private _badge;
+
+    function setBadge(address asset, IHookrRegistry.QuoteBadge badge) external {
+        _badge[asset] = badge;
+    }
+
+    function badgeForQuote(address asset) external view returns (IHookrRegistry.QuoteBadge) {
+        IHookrRegistry.QuoteBadge b = _badge[asset];
+        return b == IHookrRegistry.QuoteBadge.NONE ? IHookrRegistry.QuoteBadge.CATALOG : b;
     }
 
     function activeLaneOf(address) external view returns (address, bytes32, uint32, uint16) {
@@ -298,7 +305,6 @@ abstract contract BenchBase {
     address internal constant TRADER = address(0xB0B);
 
     uint256 internal constant PULL_AMOUNT = 1_000e6;
-    uint256 internal constant FLOAT_FUNDING = 0.01 ether;
     uint24 internal constant TAKE_PIPS = 10_000;
 
     BenchWeth internal weth;
@@ -352,19 +358,20 @@ abstract contract BenchBase {
         root.setPoolConfig(idC, _poolConfig(address(0)));
         root.setPoolConfig(idD, _poolConfig(LAUNCHER));
 
-        // Pool A: the widest bind, 128 bytes with an opsWallet, plus a launcher and a lane exemption.
+        // Pool A: the widest bind, 128 bytes with an opsWallet, plus a launcher exemption.
         root.bind(keyA, _poolConfig(LAUNCHER), abi.encode(TAKE_PIPS, TAKE_PIPS, uint16(5_000), OPS_WALLET));
         // Pool D: bound for the steady pull below; its first pull runs in setUp, off the meter.
         rules.setRecaptureMode(idD, 1);
         root.bind(keyD, _poolConfig(LAUNCHER), abi.encode(TAKE_PIPS, TAKE_PIPS, uint16(5_000), OPS_WALLET));
 
-        spigot.fundCreationFloat{value: FLOAT_FUNDING}();
+        // Vaults are created explicitly (by a keeper, the creator or a zap) with the 0.002 ETH fee.
+        spigot.deployVaultForPool{value: 0.002 ether}(address(root), idA);
+        spigot.deployVaultForPool{value: 0.002 ether}(address(root), idD);
 
         // Claims for the first pull on A, accrued before the measured transaction.
         rules.accrue(advisory.spigotOf(address(root), idA), Currency.wrap(address(quote)), PULL_AMOUNT);
 
-        // Pool D: first pull auto-deploys its vault and consumes the fee; the second claim is what gets
-        // measured on the steady path.
+        // Pool D: runs in setUp, off the meter; the second claim is what gets measured on the steady path.
         rules.accrue(advisory.spigotOf(address(root), idD), Currency.wrap(address(quote)), PULL_AMOUNT);
         spigot.pull(address(root), idD);
         rules.accrue(advisory.spigotOf(address(root), idD), Currency.wrap(address(quote)), PULL_AMOUNT);
@@ -423,14 +430,14 @@ abstract contract BenchBase {
 contract GasBenchmark is BenchBase {
     using PoolIdLibrary for PoolKey;
 
-    // 1. bind, worst case: 128-byte data with an opsWallet, a launcher exemption and a lane exemption.
-    //    Writes four cold slots (_bindings, _opsWallets, and two addresses of _exempt).
+    // 1. bind, worst case: 128-byte data with an opsWallet and a launcher exemption.
+    //    Writes three cold slots (_bindings, _opsWallets, _exemptLaunchers).
     function test_bindGas_worstCase() external {
         (bytes32 h, uint256 gasUsed) =
             root.bind(keyB, _poolConfig(LAUNCHER), abi.encode(TAKE_PIPS, TAKE_PIPS, uint16(5_000), OPS_WALLET));
         require(h == keccak256(abi.encode(TAKE_PIPS, TAKE_PIPS, uint16(5_000), OPS_WALLET)), "bind hash");
         require(gasUsed < 180_000, "bind exceeds MIN_ADVISORY_GAS_LIMIT");
-        BenchConsole.log("bind worst case (128-byte data, opsWallet + launcher + lane), gas", gasUsed);
+        BenchConsole.log("bind worst case (128-byte data, opsWallet + launcher), gas", gasUsed);
     }
 
     // 1b. bind, 1-click: empty data, no opsWallet, no exemptions. Writes one cold slot (_bindings).
@@ -484,8 +491,8 @@ contract GasBenchmark is BenchBase {
         BenchConsole.log("afterSwap exact-input sell, gas", gasUsed);
     }
 
-    // 4a. pull, first time for the pool: deploys the claim account and the vault from creationFloat,
-    //     pays Hookr, the keeper and the opsWallet, transfers to the vault and calls syncYield.
+    // 4a. pull, first time for the pool: deploys the claim account, pays Hookr, the keeper and the opsWallet,
+    //     transfers to the already deployed vault and calls syncYield.
     function test_pullGas_firstPull() external {
         uint256 g0 = gasleft();
         uint256 pulled = spigot.pull(address(root), idA);
@@ -497,7 +504,7 @@ contract GasBenchmark is BenchBase {
         require(IBenchVault(vault).yieldToken() == address(quote), "vault yield token");
         require(IBenchVault(vault).owner() == OPS_WALLET, "vault owner");
         require(IBenchVault(vault).accountedYieldBalance() > 0, "vault did not take the yield");
-        BenchConsole.log("pull first (real vault, auto-deploy from float), gas", gasUsed);
+        BenchConsole.log("pull first (claim account created, real vault bound), gas", gasUsed);
     }
 
     // 4b. pull, steady: claim account and vault exist, no creation fee, no vault deploy.

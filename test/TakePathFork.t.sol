@@ -3,8 +3,9 @@ pragma solidity 0.8.37;
 
 // Hookr take-path proof on a fork of the NEW hook: pools opened through HookrLauncher with arb recapture on and
 // two different protocolShareBps (the 2,000 floor and 3,000 above it), all four swap quadrants plus the launch
-// dev buy and the lane executor's legs, the frozen Hookr share paid to rules.protocolRecipient() at pull time,
-// and the mutant that keeps the take failing the same check.
+// dev buy, the advisory take summed from FeesAllocated events, the lane executor paying the normal take, the
+// frozen Hookr share paid to rules.protocolRecipient() at pull time, a native-quote pool that holds its vault
+// share before deployVaultForPool, and the mutant that keeps the take failing the same check.
 //
 // Run: forge test --match-contract TakePathFork -vv
 
@@ -20,11 +21,19 @@ import {LavVaultAdvisoryMutant} from "./mutant/LavVaultAdvisoryMutant.sol";
 import {LavVaultAdvisory} from "../src/LavVaultAdvisory.sol";
 import {LavHookrSpigot, ILavFactory} from "../src/LavHookrSpigot.sol";
 
+struct VmLog {
+    bytes32[] topics;
+    bytes data;
+    address emitter;
+}
+
 interface TakeVm {
     function createSelectFork(string calldata urlOrAlias, uint256 blockNumber) external returns (uint256);
     function prank(address msgSender) external;
     function warp(uint256 newTimestamp) external;
     function deal(address who, uint256 newBalance) external;
+    function recordLogs() external;
+    function getRecordedLogs() external returns (VmLog[] memory);
 }
 
 interface IRegistryAdminTake {
@@ -166,10 +175,13 @@ contract TakePathFork {
     address internal constant WETH = 0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73;
     address internal constant POOL_MANAGER = 0x8366a39CC670B4001A1121B8F6A443A643e40951;
 
-    uint256 internal constant FORK_BLOCK = 147636921;
+    uint256 internal constant FORK_BLOCK = 150742120;
     uint160 internal constant SQRT_1 = 79228162514264337593543950336;
     uint160 internal constant MIN_LIMIT = 4295128740;
     uint160 internal constant MAX_LIMIT = 1461446703485210103287273052203988822378723970341;
+
+    bytes32 internal constant FEES_ALLOCATED_TOPIC =
+        keccak256("FeesAllocated(bytes32,address,uint256,uint256,uint256,address,uint256)");
 
     address internal constant OPS = address(0xA0F5);
     address internal constant EXECUTOR = 0xBc7254072e5aCf85F5fe47CD85c890b769A3335f;
@@ -216,6 +228,19 @@ contract TakePathFork {
         VM.warp(block.timestamp + delay + 1);
         VM.prank(owner);
         reg.admit(ROOT, adm);
+    }
+
+    /// @dev Sums the advisory share credited to `recipient` from the FeesAllocated logs (event in HookrRules).
+    function _ceilShare(uint256 pulled, uint256 bps) internal pure returns (uint256) {
+        return (pulled * bps + 9_999) / 10_000;
+    }
+
+    function _advisoryFees(VmLog[] memory logs, address recipient) internal pure returns (uint256 sum) {
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].topics.length < 3 || logs[i].topics[0] != FEES_ALLOCATED_TOPIC) continue;
+            (,,, address rec, uint256 fee) = abi.decode(logs[i].data, (uint256, uint256, uint256, address, uint256));
+            if (rec == recipient) sum += fee;
+        }
     }
 
     function _member(address adv, uint16 shareBps, int24 tickSpacing, address subj)
@@ -292,6 +317,48 @@ contract TakePathFork {
         }
     }
 
+    function _memberNative(address adv, uint16 shareBps, int24 tickSpacing)
+        internal
+        view
+        returns (TakeTypes.Member memory m)
+    {
+        m = _member(adv, shareBps, tickSpacing, address(0));
+        m.quote = Currency.wrap(address(0));
+        m.config.quote = Currency.wrap(address(0));
+        m.amount0Max = 1e24;
+        m.amount1Max = 1e24;
+    }
+
+    function _launchNative(address adv, uint16 shareBps, int24 tickSpacing, bytes32 salt)
+        internal
+        returns (address subj)
+    {
+        TakeTypes.Member[] memory ms = new TakeTypes.Member[](1);
+        ms[0] = _memberNative(adv, shareBps, tickSpacing);
+        bytes[] memory cfgs = new bytes[](1);
+        cfgs[0] = abi.encode(uint24(10_000), uint24(10_000), uint16(5_000), OPS);
+        TakeTypes.Token memory tok = TakeTypes.Token({
+            existing: address(0),
+            name: "Take Native",
+            symbol: "TNAT",
+            supply: 1e24,
+            salt: salt
+        });
+        (, subj) = ILauncherTake(LAUNCHER).launchAdvised{value: 1e24}(
+            tok, ROOT, ms, cfgs, block.timestamp + 1 days
+        );
+    }
+
+    function _keyNative(address subj, int24 tickSpacing) internal view returns (PoolKey memory) {
+        return PoolKey({
+            currency0: Currency.wrap(address(0)),
+            currency1: Currency.wrap(subj),
+            fee: 0x800000,
+            tickSpacing: tickSpacing,
+            hooks: IHooks(ROOT)
+        });
+    }
+
     function _key(address subj, int24 tickSpacing) internal view returns (PoolKey memory) {
         bool subjectFirst = uint160(subj) < uint160(WETH);
         return PoolKey({
@@ -356,21 +423,31 @@ contract TakePathFork {
         int128 a0 = int128(d >> 128);
         int128 a1 = int128(d);
         if (a0 < 0) {
-            if (from != address(0)) VM.prank(from);
-            IPoolManagerTake(POOL_MANAGER).sync(k.currency0);
-            IERC20Take(Currency.unwrap(k.currency0)).transfer(POOL_MANAGER, uint256(int256(-a0)));
-            if (from != address(0)) VM.prank(from);
-            IPoolManagerTake(POOL_MANAGER).settle();
+            if (Currency.unwrap(k.currency0) == address(0)) {
+                if (from != address(0)) VM.prank(from);
+                IPoolManagerTake(POOL_MANAGER).settle{value: uint256(int256(-a0))}();
+            } else {
+                if (from != address(0)) VM.prank(from);
+                IPoolManagerTake(POOL_MANAGER).sync(k.currency0);
+                IERC20Take(Currency.unwrap(k.currency0)).transfer(POOL_MANAGER, uint256(int256(-a0)));
+                if (from != address(0)) VM.prank(from);
+                IPoolManagerTake(POOL_MANAGER).settle();
+            }
         } else if (a0 > 0) {
             if (from != address(0)) VM.prank(from);
             IPoolManagerTake(POOL_MANAGER).take(k.currency0, address(this), uint256(int256(a0)));
         }
         if (a1 < 0) {
-            if (from != address(0)) VM.prank(from);
-            IPoolManagerTake(POOL_MANAGER).sync(k.currency1);
-            IERC20Take(Currency.unwrap(k.currency1)).transfer(POOL_MANAGER, uint256(int256(-a1)));
-            if (from != address(0)) VM.prank(from);
-            IPoolManagerTake(POOL_MANAGER).settle();
+            if (Currency.unwrap(k.currency1) == address(0)) {
+                if (from != address(0)) VM.prank(from);
+                IPoolManagerTake(POOL_MANAGER).settle{value: uint256(int256(-a1))}();
+            } else {
+                if (from != address(0)) VM.prank(from);
+                IPoolManagerTake(POOL_MANAGER).sync(k.currency1);
+                IERC20Take(Currency.unwrap(k.currency1)).transfer(POOL_MANAGER, uint256(int256(-a1)));
+                if (from != address(0)) VM.prank(from);
+                IPoolManagerTake(POOL_MANAGER).settle();
+            }
         } else if (a1 > 0) {
             if (from != address(0)) VM.prank(from);
             IPoolManagerTake(POOL_MANAGER).take(k.currency1, address(this), uint256(int256(a1)));
@@ -381,11 +458,19 @@ contract TakePathFork {
     // ---- the take path ----
 
     function test_takePath() external {
+        VM.recordLogs();
         address tA = _launchNew(address(advisory), 2_000, 60, bytes32(uint256(1)), true, 1e18);
-        address tB = _launchNew(address(advisory), 3_000, 10, bytes32(uint256(2)), false, 0);
+        VmLog[] memory launchLogs = VM.getRecordedLogs();
 
         PoolId idA = _key(tA, 60).toId();
+        address acctA = advisory.spigotOf(ROOT, idA);
+        // the launcher's dev buy is the one exempt unauthenticated swap: it paid no take
+        require(IERC20Take(tA).balanceOf(address(this)) > 0, "launch dev buy did not deliver subject");
+        require(_advisoryFees(launchLogs, acctA) == 0, "launch dev buy paid a take");
+
+        address tB = _launchNew(address(advisory), 3_000, 10, bytes32(uint256(2)), false, 0);
         PoolId idB = _key(tB, 10).toId();
+        address acctB = advisory.spigotOf(ROOT, idB);
 
         require(advisory.binding(ROOT, idA).hookrShareBps == 2_000, "floor share not frozen");
         require(advisory.binding(ROOT, idB).hookrShareBps == 3_000, "high share not frozen");
@@ -393,37 +478,37 @@ contract TakePathFork {
         PoolKey memory kA = _key(tA, 60);
         PoolKey memory kB = _key(tB, 10);
 
+        VM.recordLogs();
         _quadrants(kA, tA, 1);
         _quadrants(kB, tB, 2);
+        VmLog[] memory logs = VM.getRecordedLogs();
+        uint256 accA = _advisoryFees(logs, acctA);
+        uint256 accB = _advisoryFees(logs, acctB);
+        require(accA > 0 && accB > 0, "no advisory fee credited");
 
-        // the lane executor's swap is exempt: sender == laneExecutor, unauthenticated -> take 0
-        address acctA0 = advisory.spigotOf(ROOT, idA);
-        uint256 claimBefore = IHookrProtocolClaims(RULES).claimable(Currency.wrap(WETH), acctA0);
+        // the lane executor is not exempt: its swap pays the normal 1% take
         bool s0A = Currency.unwrap(kA.currency0) == tA;
+        VM.recordLogs();
         _swapAs(kA, !s0A, -int256(1e15), EXECUTOR);
-        uint256 claimAfter = IHookrProtocolClaims(RULES).claimable(Currency.wrap(WETH), acctA0);
-        require(claimAfter == claimBefore, "lane executor paid a take");
+        VmLog[] memory exLogs = VM.getRecordedLogs();
+        uint256 exFee = _advisoryFees(exLogs, acctA);
+        require(exFee == 1e13, "lane executor paid no or wrong take");
+        accA += exFee;
 
-        // the claims accrue on the HookrRules side for the per-pool claim account
-        address acctA = advisory.spigotOf(ROOT, idA);
-        address acctB = advisory.spigotOf(ROOT, idB);
-        uint256 accA = IHookrProtocolClaims(RULES).claimable(Currency.wrap(WETH), acctA);
-        uint256 accB = IHookrProtocolClaims(RULES).claimable(Currency.wrap(WETH), acctB);
-        require(accA > 0 && accB > 0, "no claim accrued");
-
-        spigot.fundCreationFloat{value: 0.05 ether}();
+        spigot.deployVaultForPool{value: 0.002 ether}(ROOT, idA);
+        spigot.deployVaultForPool{value: 0.002 ether}(ROOT, idB);
 
         uint256 b0 = IERC20Take(WETH).balanceOf(PROTOCOL_RECIPIENT);
         uint256 pulledA = spigot.pull(ROOT, idA);
         uint256 gotA = IERC20Take(WETH).balanceOf(PROTOCOL_RECIPIENT) - b0;
-        require(pulledA == accA, "pull A != claimable");
-        require(gotA == pulledA * 2_000 / 10_000, "hookr share A");
+        require(pulledA == accA, "pull A != FeesAllocated sum");
+        require(gotA == _ceilShare(pulledA, 2_000), "hookr share A");
 
         uint256 b1 = IERC20Take(WETH).balanceOf(PROTOCOL_RECIPIENT);
         uint256 pulledB = spigot.pull(ROOT, idB);
         uint256 gotB = IERC20Take(WETH).balanceOf(PROTOCOL_RECIPIENT) - b1;
-        require(pulledB == accB, "pull B != claimable");
-        require(gotB == pulledB * 3_000 / 10_000, "hookr share B");
+        require(pulledB == accB, "pull B != FeesAllocated sum");
+        require(gotB == _ceilShare(pulledB, 3_000), "hookr share B");
 
         // the frozen share is the Rules' own protocolShareBps, and the recipient is the Rules' one
         require(IHookrProtocolClaims(RULES).protocolRecipient() == PROTOCOL_RECIPIENT, "recipient");
@@ -433,14 +518,16 @@ contract TakePathFork {
         require(advisory.binding(ROOT, idB).hookrShareBps == 3_000, "binding B");
 
         // a second round: the floor again happens once per pull, not once per take
+        VM.recordLogs();
         _quadrants(kA, tA, 3);
-        uint256 accA2 = IHookrProtocolClaims(RULES).claimable(Currency.wrap(WETH), acctA);
-        require(accA2 > 0, "no second claim");
+        VmLog[] memory logs2 = VM.getRecordedLogs();
+        uint256 accA2 = _advisoryFees(logs2, acctA);
+        require(accA2 > 0, "no second advisory fee");
         uint256 b2 = IERC20Take(WETH).balanceOf(PROTOCOL_RECIPIENT);
         uint256 pulledA2 = spigot.pull(ROOT, idA);
         uint256 gotA2 = IERC20Take(WETH).balanceOf(PROTOCOL_RECIPIENT) - b2;
-        require(pulledA2 == accA2, "pull A2 != claimable");
-        require(gotA2 == pulledA2 * 2_000 / 10_000, "hookr share A2");
+        require(pulledA2 == accA2, "pull A2 != FeesAllocated sum");
+        require(gotA2 == _ceilShare(pulledA2, 2_000), "hookr share A2");
     }
 
     // The negative control: a copy of the block that keeps the whole take fails the same check.
@@ -455,20 +542,59 @@ contract TakePathFork {
         PoolId idC = kC.toId();
         require(madv.binding(ROOT, idC).hookrShareBps == 0, "mutant should carry a zero share");
 
+        VM.recordLogs();
         _quadrants(kC, tC, 4);
+        VmLog[] memory logs = VM.getRecordedLogs();
         address acct = madv.spigotOf(ROOT, idC);
-        uint256 acc = IHookrProtocolClaims(RULES).claimable(Currency.wrap(WETH), acct);
-        require(acc > 0, "no mutant claim");
+        uint256 acc = _advisoryFees(logs, acct);
+        require(acc > 0, "no mutant fee credited");
 
-        mspigot.fundCreationFloat{value: 0.05 ether}();
+        mspigot.deployVaultForPool{value: 0.002 ether}(ROOT, idC);
         uint256 b0 = IERC20Take(WETH).balanceOf(PROTOCOL_RECIPIENT);
         uint256 pulled = mspigot.pull(ROOT, idC);
         uint256 got = IERC20Take(WETH).balanceOf(PROTOCOL_RECIPIENT) - b0;
-        uint256 want = pulled * 3_000 / 10_000;
+        require(pulled == acc, "mutant pull != FeesAllocated sum");
+        uint256 want = _ceilShare(pulled, 3_000);
         require(want > 0, "no share expected");
         // the same check the real block passes fails here: the take was kept, nothing went to Hookr
         require(got < want, "mutant should fail the share check");
         require(got == 0, "mutant paid nothing");
+    }
+
+    // A native-ETH pool: launch -> swaps -> pull holds the vault share in ETH -> deployVaultForPool wraps it to
+    // WETH and delivers it to the new vault.
+    function test_nativePool_holdsEthThenDeployDelivers() external {
+        VM.recordLogs();
+        address tN = _launchNative(address(advisory), 2_000, 60, bytes32(uint256(5)));
+        VmLog[] memory launchLogs = VM.getRecordedLogs();
+        PoolKey memory kN = _keyNative(tN, 60);
+        PoolId idN = kN.toId();
+        address acct = advisory.spigotOf(ROOT, idN);
+        require(advisory.binding(ROOT, idN).hookrShareBps == 2_000, "native binding");
+        require(_advisoryFees(launchLogs, acct) == 0, "native launch dev buy paid a take");
+
+        VM.recordLogs();
+        _quadrants(kN, tN, 7);
+        VmLog[] memory logs = VM.getRecordedLogs();
+        uint256 acc = _advisoryFees(logs, acct);
+        require(acc > 0, "no native advisory fee");
+
+        uint256 b0 = PROTOCOL_RECIPIENT.balance;
+        uint256 pulled = spigot.pull(ROOT, idN);
+        require(pulled == acc, "native pull != FeesAllocated sum");
+        require(PROTOCOL_RECIPIENT.balance - b0 == _ceilShare(pulled, 2_000), "native hookr share");
+        require(spigot.vaultOf(ROOT, idN) == address(0), "pull deployed a vault");
+        uint256 remaining = pulled - _ceilShare(pulled, 2_000);
+        uint256 distributable = remaining - (remaining * 50 / 10_000);
+        uint256 vaultAmount = distributable * 5_000 / 10_000;
+        require(spigot.held(ROOT, idN, Currency.wrap(address(0))) == vaultAmount, "native share not held");
+        require(address(spigot).balance == vaultAmount, "held not backed by ETH");
+
+        address vault = spigot.deployVaultForPool{value: 0.002 ether}(ROOT, idN);
+        require(vault != address(0), "vault not deployed");
+        require(spigot.held(ROOT, idN, Currency.wrap(address(0))) == 0, "held not cleared");
+        require(address(spigot).balance == 0, "ETH left in spigot");
+        require(IERC20Take(WETH).balanceOf(vault) == vaultAmount - (vaultAmount * 1_000 / 10_000), "vault WETH amount");
     }
 
     // all four quadrants on one pool: exact-in buy, exact-out buy, exact-in sell, exact-out sell,
@@ -489,4 +615,5 @@ contract TakePathFork {
         // exact-out sell: exact quote out
         _swap(k, s0, int256(sellOut));
     }
+    receive() external payable {}
 }

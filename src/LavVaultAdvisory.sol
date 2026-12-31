@@ -10,11 +10,10 @@ import {IHookrRoot} from "hookr/interfaces/IHookrRoot.sol";
 import {IHookrRules} from "hookr/interfaces/IHookrRules.sol";
 import {IHookrRulesConfig} from "hookr/interfaces/IHookrRulesConfig.sol";
 import {IHookrRecaptureRules} from "hookr/interfaces/IHookrRecaptureRules.sol";
-import {IHookrLaneRules} from "hookr/interfaces/IHookrLaneRules.sol";
-import {IHookrLanes} from "hookr/interfaces/IHookrLanes.sol";
 interface ILavSpigotMetadata {
     function accountInitCodeHash() external view returns (bytes32);
     function weth() external view returns (address);
+    function advisory() external view returns (address);
 }
 interface IERC20Metadata {
     function decimals() external view returns (uint8);
@@ -49,12 +48,10 @@ contract LavVaultAdvisory is IHookrAdvisory {
     ///         to `bind` as well as to every swap-path call (IHookrRegistry.Admission.gasLimit: "the gas the root
     ///         forwards to the module's calls"), so the floor has to cover the bind's reads *and* its storage writes.
     ///         Worst case is the 128-byte bind data on a pool that has both an opsWallet and an exemption: the
-    ///         admission, the quote's `decimals`, the pool's frozen 16-word RulesConfig, the recapture minimum, a
-    ///         `recaptureMode` staticcall and `activeLaneOf`, and then four cold slots (_bindings, _opsWallets, and the two addresses of
-    ///         _exempt). The empty-data 1-click path skips _opsWallets and costs one cold slot less.
+    ///         admission, the quote's `decimals` and registry badge, the pool's frozen 16-word RulesConfig, the
+    ///         recapture minimum, and then three cold slots (_bindings, _opsWallets, _exemptLaunchers). The
+    ///         empty-data 1-click path skips _opsWallets and costs one cold slot less.
     uint32 public constant MIN_ADVISORY_GAS_LIMIT = 180_000;
-    uint256 private constant RECAPTURE_READ_GAS = 50_000;
-    uint256 private constant CALL_RESERVE = 10_000;
     /// @notice Packed into exactly 1 storage slot (248 / 256 bits) for hot-path swaps.
     struct Binding {
         address spigot;         // 160 bits: deterministic CREATE2 LavPoolClaimAccount for (root, id)
@@ -63,11 +60,7 @@ contract LavVaultAdvisory is IHookrAdvisory {
         uint16 vaultShareBps;   // 16 bits:  share of post-Hookr slice sent to LiquidAccountVault (1,000..10,000)
         uint16 hookrShareBps;   // 16 bits:  frozen share of the gross pull paid to Hookr: the pool's own frozen
                                 //           RulesConfig.protocolShareBps, refused at bind outside 2,000..5,000
-        bool hasExempt;         // 8 bits:   whether unauthenticated launcher/laneExecutor exemptions exist
-    }
-    struct Exempt {
-        address launcher;
-        address laneExecutor;
+        bool hasExempt;         // 8 bits:   whether the unauthenticated liquidityOwner (launcher) exemption exists
     }
     /// @notice Canonical Hookr admission registry.
     IHookrRegistry public immutable registry;
@@ -79,11 +72,12 @@ contract LavVaultAdvisory is IHookrAdvisory {
     bytes32 public immutable accountInitCodeHash;
     mapping(address root => mapping(PoolId id => Binding)) private _bindings;
     mapping(address root => mapping(PoolId id => address)) private _opsWallets;
-    mapping(address root => mapping(PoolId id => Exempt)) private _exempt;
+    mapping(address root => mapping(PoolId id => address)) private _exemptLaunchers;
     error Unauthorized();
     error AlreadyBound(address root, PoolId id);
     error InvalidConfig();
     error IdenticalVaultTokens(address token);
+    error QuoteNotReviewed(address quote);
     error TakeAboveAdmission(uint24 take, uint24 admitted);
     error AggregateCapTooLow(uint256 rulesCeiling, uint24 take, uint24 poolCap);
     error GasLimitTooLow(uint32 limit, uint32 minimum);
@@ -97,7 +91,7 @@ contract LavVaultAdvisory is IHookrAdvisory {
         uint16 vaultShareBps,
         uint16 hookrShareBps,
         address opsWallet,
-        address laneExecutor
+        address exemptLauncher
     );
     constructor(IHookrRegistry registry_, address spigotRouter_) {
         if (address(registry_).code.length == 0 || spigotRouter_.code.length == 0) {
@@ -132,9 +126,9 @@ contract LavVaultAdvisory is IHookrAdvisory {
     function opsWalletOf(address root, PoolId id) external view returns (address) {
         return _opsWallets[root][id];
     }
-    /// @notice Frozen unauthenticated exempt callers (launcher dev-buy & arb recapture lane executor).
-    function exemptOf(address root, PoolId id) external view returns (Exempt memory) {
-        return _exempt[root][id];
+    /// @notice Frozen unauthenticated exempt caller (the launcher's own launch buy), or zero.
+    function exemptOf(address root, PoolId id) external view returns (address) {
+        return _exemptLaunchers[root][id];
     }
     /// @inheritdoc IHookrAdvisory
     /// @dev Accepts three canonical `data` encodings so `/builder`, `hookr_build_launch` MCP defaults, and custom
@@ -155,6 +149,8 @@ contract LavVaultAdvisory is IHookrAdvisory {
             || PoolId.unwrap(IHookrRoot(msg.sender).bindingPool()) != PoolId.unwrap(id)
         ) revert Unauthorized();
         if (_bindings[msg.sender][id].spigot != address(0)) revert AlreadyBound(msg.sender, id);
+        // The spigot settles this pool from its own pinned advisory; a different or empty slot would strand the take.
+        if (ILavSpigotMetadata(spigotRouter).advisory() != address(this)) revert InvalidConfig();
         if (config.advisory != address(this) || config.advisoryPhases != PHASES || config.advisoryFailOpen) {
             revert InvalidConfig();
         }
@@ -170,6 +166,13 @@ contract LavVaultAdvisory is IHookrAdvisory {
         address quote = Currency.unwrap(config.quote);
         if (quote != address(0)) {
             require(IERC20Metadata(quote).decimals() <= 18, "Yield decimals > 18");
+            // A quote that is not a reviewed CATALOG or CLASS asset is refused: fee-on-transfer tokens would make
+            // HookrRules.claimTo revert (it requires the exact amount to arrive), and an unreviewed token can also
+            // blacklist the spigot. Native ETH is not checked.
+            IHookrRegistry.QuoteBadge badge = registry.badgeForQuote(quote);
+            if (badge != IHookrRegistry.QuoteBadge.CATALOG && badge != IHookrRegistry.QuoteBadge.CLASS) {
+                revert QuoteNotReviewed(quote);
+            }
         }
         (uint24 buyTake, uint24 sellTake, uint16 vaultShareBps, address opsWallet) = _decodeConfig(data, config);
         uint24 maxTake = buyTake > sellTake ? buyTake : sellTake;
@@ -203,10 +206,12 @@ contract LavVaultAdvisory is IHookrAdvisory {
         // the pool.
         uint16 hookrShareBps = rc.protocolShareBps;
         if (hookrShareBps < MIN_HOOKR_SHARE_BPS || hookrShareBps > 5_000) revert InvalidConfig();
-        address executor = _frozenLaneExecutor(msg.sender, id, config.rules);
-        bool hasExempt = config.liquidityOwner != address(0) || executor != address(0);
+        // Only the launch's own first buy is exempt (liquidityOwner is the launcher at pool initialization). Lane
+        // executors and every other unauthenticated swap pay the take like any other swap.
+        address exemptLauncher = config.liquidityOwner;
+        bool hasExempt = exemptLauncher != address(0);
         if (hasExempt) {
-            _exempt[msg.sender][id] = Exempt({launcher: config.liquidityOwner, laneExecutor: executor});
+            _exemptLaunchers[msg.sender][id] = exemptLauncher;
         }
         address spigot = spigotOf(msg.sender, id);
         // The ops share is pushed to this address on every pull. These addresses cannot return it: the advisory
@@ -232,7 +237,7 @@ contract LavVaultAdvisory is IHookrAdvisory {
             hasExempt: hasExempt
         });
         emit LavPoolBound(
-            msg.sender, id, spigot, buyTake, sellTake, vaultShareBps, hookrShareBps, opsWallet, executor
+            msg.sender, id, spigot, buyTake, sellTake, vaultShareBps, hookrShareBps, opsWallet, exemptLauncher
         );
         return keccak256(data);
     }
@@ -340,23 +345,8 @@ contract LavVaultAdvisory is IHookrAdvisory {
         }
         revert InvalidConfig();
     }
-    function _frozenLaneExecutor(address root, PoolId id, address rules) private view returns (address executor) {
-        if (gasleft() < RECAPTURE_READ_GAS + RECAPTURE_READ_GAS / 63 + CALL_RESERVE) revert InsufficientGas();
-        bytes memory input = abi.encodeCall(IHookrLaneRules.recaptureMode, (id));
-        bool ok;
-        uint256 mode;
-        assembly ("memory-safe") {
-            let out := mload(0x40)
-            ok := staticcall(RECAPTURE_READ_GAS, rules, add(input, 32), mload(input), out, 32)
-            ok := and(ok, eq(returndatasize(), 32))
-            mode := mload(out)
-        }
-        if (!ok || mode == 0) return address(0);
-        (executor,,,) = IHookrLanes(address(registry)).activeLaneOf(root);
-    }
     function _isExemptUnauthenticated(Binding memory b, HookrTypes.SwapContext calldata x) private view returns (bool) {
         if (x.authenticated || !b.hasExempt) return false;
-        Exempt memory e = _exempt[msg.sender][x.id];
-        return x.sender == e.laneExecutor || x.sender == e.launcher;
+        return x.sender == _exemptLaunchers[msg.sender][x.id];
     }
 }
